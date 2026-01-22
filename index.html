@@ -1,0 +1,986 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>TONY STUDIO - AI貼圖創意發動機</title>
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- React & ReactDOM -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    
+    <!-- Babel (for JSX) -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <!-- Framer Motion -->
+    <script src="https://unpkg.com/framer-motion@10.16.4/dist/framer-motion.js"></script>
+    
+    <!-- JSZip -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+
+    <!-- Google Fonts -->
+    <link href="https://fonts.googleapis.com/css2?family=Caveat:wght@700&family=Inter:wght@400;500;600;700;900&display=swap" rel="stylesheet">
+
+    <style>
+        body { font-family: 'Inter', sans-serif; background-color: #000000; color: #e5e7eb; }
+        .font-caveat { font-family: 'Caveat', cursive; }
+        .bg-grid-pattern { 
+            background-image: linear-gradient(rgba(255,255,255,0.07) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,0.07) 1px, transparent 1px); 
+            background-size: 20px 20px; 
+        }
+        
+        @keyframes fade-in-down {
+            0% { opacity: 0; transform: translateY(-20px) translateX(-50%); }
+            100% { opacity: 1; transform: translateY(0) translateX(-50%); }
+        }
+        .animate-fade-in-down { animation: fade-in-down 0.5s ease-out forwards; }
+        
+        .custom-checkbox:checked {
+            background-color: #FBBF24;
+            border-color: #FBBF24;
+        }
+        .custom-checkbox:checked::after {
+            opacity: 1;
+        }
+        
+        /* Custom Scrollbar */
+        ::-webkit-scrollbar { width: 8px; }
+        ::-webkit-scrollbar-track { background: #1f2937; }
+        ::-webkit-scrollbar-thumb { background: #4b5563; border-radius: 4px; }
+        ::-webkit-scrollbar-thumb:hover { background: #9ca3af; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useRef, useEffect, useCallback, useMemo } = React;
+        const { motion, AnimatePresence } = window.Motion;
+
+        // --- 輔助函式 ---
+
+        const toBase64 = file => new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.readAsDataURL(file);
+            reader.onload = () => resolve(reader.result);
+            reader.onerror = error => reject(error);
+        });
+
+        // PCM 轉 WAV 轉換器
+        const pcmToWav = (base64PCM, sampleRate = 24000) => {
+            const binaryString = atob(base64PCM);
+            const len = binaryString.length;
+            const bytes = new Uint8Array(len);
+            for (let i = 0; i < len; i++) {
+                bytes[i] = binaryString.charCodeAt(i);
+            }
+            const pcm16Buffer = bytes.buffer;
+
+            const numChannels = 1;
+            const byteRate = sampleRate * numChannels * 2;
+            const blockAlign = numChannels * 2;
+            const dataSize = pcm16Buffer.byteLength;
+            const buffer = new ArrayBuffer(44 + dataSize);
+            const view = new DataView(buffer);
+
+            const writeString = (offset, string) => {
+                for (let i = 0; i < string.length; i++) {
+                    view.setUint8(offset + i, string.charCodeAt(i));
+                }
+            };
+
+            writeString(0, 'RIFF');
+            view.setUint32(4, 36 + dataSize, true);
+            writeString(8, 'WAVE');
+            writeString(12, 'fmt ');
+            view.setUint32(16, 16, true);
+            view.setUint16(20, 1, true); 
+            view.setUint16(22, numChannels, true);
+            view.setUint32(24, sampleRate, true);
+            view.setUint32(28, byteRate, true);
+            view.setUint16(32, blockAlign, true);
+            view.setUint16(34, 16, true); 
+            writeString(36, 'data');
+            view.setUint32(40, dataSize, true);
+
+            const pcmData = new Uint8Array(pcm16Buffer);
+            const wavData = new Uint8Array(buffer);
+            wavData.set(pcmData, 44);
+
+            return new Blob([wavData], { type: 'audio/wav' });
+        };
+
+        const fetchWithRetry = (url, options, retries = 3, backoff = 1000) => {
+            return new Promise((resolve, reject) => {
+                const attempt = async (retryCount, delay) => {
+                    try {
+                        const response = await fetch(url, options);
+                        if (!response.ok) {
+                            const errorData = await response.json().catch(() => ({}));
+                            console.error('API 錯誤:', errorData);
+                            if (response.status === 429 && retryCount > 0) {
+                                console.log(`請求頻率過高。將在 ${delay / 1000} 秒後重試...`);
+                                setTimeout(() => attempt(retryCount - 1, delay * 2), delay);
+                            } else if (response.status === 401 || response.status === 403) { // 403 sometimes too
+                                reject(new Error(`API 授權失敗 (401/403)。請檢查您的 API Key 是否正確且有效。`));
+                            }
+                            else {
+                                reject(new Error(`API 請求失敗，狀態碼 ${response.status}: ${errorData.error?.message || '未知錯誤'}`));
+                            }
+                        } else {
+                            resolve(response.json());
+                        }
+                    } catch (error) {
+                        if (retryCount > 0) {
+                            console.log(`請求失敗。將在 ${delay / 1000} 秒後重試...`, error);
+                            setTimeout(() => attempt(retryCount - 1, delay * 2), delay);
+                        } else {
+                            reject(error);
+                        }
+                    }
+                };
+                attempt(retries, backoff);
+            });
+        };
+
+        // --- API 呼叫函式 (需要傳入 apiKey) ---
+
+        const generateImageWithRetry = async (payload, apiKey, totalAttempts = 3) => {
+            let lastError;
+            for (let attempt = 1; attempt <= totalAttempts; attempt++) {
+                try {
+                    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent?key=${apiKey}`;
+                    
+                    const result = await fetchWithRetry(apiUrl, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(payload)
+                    });
+                    
+                    const candidate = result?.candidates?.[0];
+                    const base64Data = candidate?.content?.parts?.find(p => p.inlineData)?.inlineData?.data;
+
+                    if (base64Data) {
+                        return `data:image/png;base64,${base64Data}`;
+                    }
+                    
+                    const finishReason = candidate?.finishReason;
+                    let errorMessage = "API 未返回圖片資料。";
+                    if (finishReason) errorMessage += ` 完成原因: ${finishReason}.`;
+                    lastError = new Error(errorMessage);
+
+                } catch (error) {
+                    lastError = error;
+                    console.error(`第 ${attempt}/${totalAttempts} 次嘗試失敗:`, error);
+                }
+
+                if (attempt < totalAttempts) {
+                    const delay = 2500 * Math.pow(2, attempt - 1);
+                    await new Promise(res => setTimeout(res, delay));
+                }
+            }
+            throw new Error(`圖片生成失敗。最後錯誤: ${lastError?.message || '未知錯誤'}`);
+        };
+
+        const generateSpeech = async (text, apiKey) => {
+            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${apiKey}`;
+            
+            const prompt = `Say cheerfully and expressively in English: "${text}"`;
+
+            const payload = {
+                contents: [{ parts: [{ text: prompt }] }],
+                generationConfig: {
+                    responseModalities: ["AUDIO"],
+                    speechConfig: {
+                        voiceConfig: {
+                            prebuiltVoiceConfig: { voiceName: "Kore" }
+                        }
+                    }
+                }
+            };
+
+            const result = await fetchWithRetry(apiUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+
+            const base64Audio = result.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+            if (!base64Audio) throw new Error("TTS API 未返回音訊");
+
+            const wavBlob = pcmToWav(base64Audio);
+            return URL.createObjectURL(wavBlob);
+        };
+
+        const generateSocialCaptions = async (emotion, memeText, style, apiKey) => {
+            const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+
+            const prompt = `Create 2 short, witty, and fun social media captions (in Traditional Chinese) and 5 trending hashtags for a sticker that shows a person looking "${emotion}" with the text "${memeText || ''}". The art style is "${style}".
+            
+            Output Format: JSON object with keys "captions" (array of strings) and "hashtags" (array of strings).`;
+
+            const payload = {
+                contents: [{ parts: [{ text: prompt }] }],
+                generationConfig: {
+                    responseMimeType: "application/json",
+                    responseSchema: {
+                        type: "OBJECT",
+                        properties: {
+                            "captions": { "type": "ARRAY", "items": { "type": "STRING" } },
+                            "hashtags": { "type": "ARRAY", "items": { "type": "STRING" } }
+                        }
+                    }
+                }
+            };
+
+            const result = await fetchWithRetry(apiUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+
+            const jsonText = result.candidates?.[0]?.content?.parts?.[0]?.text;
+            return JSON.parse(jsonText);
+        };
+
+        const removeBackground = (imageUrl) => {
+            return new Promise((resolve, reject) => {
+                const img = new Image();
+                img.crossOrigin = 'anonymous';
+                
+                img.onload = () => {
+                    const canvas = document.createElement('canvas');
+                    const ctx = canvas.getContext('2d');
+                    
+                    canvas.width = img.width;
+                    canvas.height = img.height;
+                    
+                    ctx.drawImage(img, 0, 0);
+                    
+                    const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                    const data = imageData.data;
+                    
+                    // HSV 綠幕去背演算法
+                    for (let i = 0; i < data.length; i += 4) {
+                        const r = data[i];
+                        const g = data[i + 1];
+                        const b = data[i + 2];
+                        
+                        const max = Math.max(r, g, b);
+                        const min = Math.min(r, g, b);
+                        const delta = max - min;
+                        
+                        let hue = 0;
+                        if (delta !== 0) {
+                            if (max === g) {
+                                hue = 60 * ((b - r) / delta + 2);
+                            } else if (max === r) {
+                                hue = 60 * ((g - b) / delta + 4);
+                            } else {
+                                hue = 60 * ((r - g) / delta);
+                            }
+                        }
+                        if (hue < 0) hue += 360;
+                        
+                        const saturation = max === 0 ? 0 : delta / max;
+                        const value = max / 255;
+                        
+                        // 針對生成式AI產生的鮮豔綠色進行微調
+                        const isGreenHue = (hue >= 60 && hue <= 160); 
+                        const isHighSaturation = saturation > 0.3; 
+                        const isBright = value > 0.3;
+                        const isGreenDominant = (g > r + 15 && g > b + 15); // 嚴格一點
+
+                        if (isGreenHue && isHighSaturation && isBright && isGreenDominant) {
+                            data[i + 3] = 0; 
+                        }
+                    }
+                    
+                    ctx.putImageData(imageData, 0, 0);
+                    resolve(canvas.toDataURL('image/png'));
+                };
+                
+                img.onerror = () => reject(new Error('圖片載入失敗'));
+                img.src = imageUrl;
+            });
+        };
+
+        const styleMap = {
+            'Q版卡通': 'Chibi cartoon style',
+            '手繪插畫': 'Hand-drawn illustration style',
+            '漫畫風': 'Manga style',
+            '水彩風': 'Watercolor style',
+            '油畫風': 'Oil painting style',
+            '3D皮克斯風': '3D Pixar style',
+            '極簡扁平': 'Minimalist flat design style',
+            '日系療癒風': 'Japanese healing (Iyashikei) style',
+            '美式漫畫風': 'American comic book style',
+            '真實寫真風': 'Photorealistic style',
+            '塗鴉潮流風': 'Graffiti street art style',
+            '毛線玩偶風': 'Yarn doll knit style',
+            '吉卜力風': 'Ghibli studio anime style',
+            '3D泡泡馬特風': '3D Pop Mart style',
+            'JOJO Style': "JoJo's Bizarre Adventure manga style",
+            '鉛筆素描': 'Pencil sketch style',
+            '水墨畫風': 'Chinese ink wash painting style',
+            '黏土畫': 'Claymation style',
+            '穆夏風': 'Alphonse Mucha Art Nouveau style',
+            '梵谷風': 'Vincent van Gogh style',
+            '畢卡索風': 'Picasso cubism style'
+        };
+
+        const getModelInstruction = (prompt, addText, style, ratio) => {
+            const englishStyle = styleMap[style] || 'Chibi cartoon style';
+            let instruction = `Your primary and most crucial task is to use the person from the reference photo as the main character. You MUST preserve their exact facial features, likeness, hairstyle, and perceived gender. The goal is to make a sticker *of this specific person*. Do NOT create a new character.
+        Transform THIS person into a cute, expressive chat sticker, applying the following style and action:
+        - **Style:** ${englishStyle}
+        - **Action:** "${prompt.base}"
+        - **Aspect Ratio:** ${ratio}
+
+        **CRITICAL REQUIREMENT FOR BACKGROUND:**
+        The sticker MUST have a SOLID, BRIGHT LIME GREEN background (RGB: 0, 255, 0). Do not generate any other background scenery. This is absolutely necessary for software background removal.
+
+        The sticker MUST have a thick, clean white outline around the character.
+        The final image should be a high-quality PNG.`;
+
+            if (addText && prompt.memeText) {
+                instruction += `\nAdditionally, incorporate the text "${prompt.memeText}" into the sticker design in a fun, stylized, and readable English font. The text should be inside the sticker boundary.`;
+            }
+            return instruction;
+        };
+
+        // --- Icons & Components ---
+
+        const IconUpload = () => <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-10 h-10"><path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5m-13.5-9L12 3m0 0 4.5 4.5M12 3v13.5" /></svg>;
+        const IconSparkles = () => <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-6 h-6"><path strokeLinecap="round" strokeLinejoin="round" d="M9.813 15.904 9 18.75l-.813-2.846a4.5 4.5 0 0 0-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 0 0 3.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 0 0 3.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 0 0-3.09 3.09ZM18.259 8.715 18 9.75l-.259-1.035a3.375 3.375 0 0 0-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 0 0 2.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 0 0 2.456 2.456L21.75 6l-1.035.259a3.375 3.375 0 0 0-2.456 2.456ZM16.894 20.567 16.5 21.75l-.394-1.183a2.25 2.25 0 0 0-1.423-1.423L13.5 18.75l1.183-.394a2.25 2.25 0 0 0 1.423-1.423l.394-1.183.394 1.183a2.25 2.25 0 0 0 1.423 1.423l1.183.394-1.183.394a2.25 2.25 0 0 0-1.423 1.423Z" /></svg>;
+        const IconDownload = () => <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-5 h-5"><path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5M16.5 12 12 16.5m0 0L7.5 12m4.5 4.5V3" /></svg>;
+        const IconCamera = () => <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-6 h-6"><path strokeLinecap="round" strokeLinejoin="round" d="M6.827 6.175A2.31 2.31 0 0 1 5.186 7.23c-.38.054-.757.112-1.134.175C2.999 7.58 2.25 8.507 2.25 9.574V18a2.25 2.25 0 0 0 2.25 2.25h15A2.25 2.25 0 0 0 21.75 18V9.574c0-1.067-.75-1.994-1.802-2.169a47.865 47.865 0 0 0-1.134-.175 2.31 2.31 0 0 1-1.64-1.055l-.822-1.316a2.192 2.192 0 0 0-1.736-1.039 48.776 48.776 0 0 0-5.232 0 2.192 2.192 0 0 0-1.736 1.039l-.821 1.316Z" /><path strokeLinecap="round" strokeLinejoin="round" d="M16.5 12.75a4.5 4.5 0 1 1-9 0 4.5 4.5 0 0 1 9 0ZM18.75 10.5h.008v.008h-.008V10.5Z" /></svg>;
+        const IconZip = () => <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth="1.5" stroke="currentColor" className="w-6 h-6"><path strokeLinecap="round" strokeLinejoin="round" d="M20.25 7.5l-.625 10.632a2.25 2.25 0 01-2.247 2.118H6.622a2.25 2.25 0 01-2.247-2.118L3.75 7.5M10 11.25h4M3.375 7.5h17.25c.621 0 1.125-.504 1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125H3.375c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125z" /></svg>;
+        const IconSpeaker = () => <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-5 h-5"><path strokeLinecap="round" strokeLinejoin="round" d="M19.114 5.636a9 9 0 0 1 0 12.728M16.463 8.288a5.25 5.25 0 0 1 0 7.424M6.75 8.25l4.72-4.72a.75.75 0 0 1 1.28.53v15.88a.75.75 0 0 1-1.28.53l-4.72-4.72H4.51c-.88 0-1.704-.507-1.938-1.354A9.01 9.01 0 0 1 2.25 12c0-.83.112-1.633.322-2.396C2.806 8.756 3.63 8.25 4.51 8.25H6.75Z" /></svg>;
+        const IconCaption = () => <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-5 h-5"><path strokeLinecap="round" strokeLinejoin="round" d="M7.5 8.25h9m-9 3H12m-9.75 1.51c0 1.6 1.123 2.994 2.707 3.227 1.129.166 2.27.293 3.423.379.35.026.67.21.865.501L12 21l2.755-4.133a1.14 1.14 0 0 1 .865-.501 48.172 48.172 0 0 0 3.423-.379c1.584-.233 2.707-1.626 2.707-3.228V6.741c0-1.602-1.123-2.995-2.707-3.228A48.394 48.394 0 0 0 12 3c-2.392 0-4.744.175-7.043.513C3.373 3.746 2.25 5.14 2.25 6.741v6.018Z" /></svg>;
+        const IconKey = () => <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-6 h-6"><path strokeLinecap="round" strokeLinejoin="round" d="M15.75 5.25a3 3 0 0 1 3 3m3 0a6 6 0 0 1-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1 1 21.75 8.25Z" /></svg>;
+
+        const Button = ({ children, onClick, disabled, primary = false, className = '' }) => {
+            const baseClass = "px-6 py-2 rounded-md font-semibold tracking-wider uppercase transition-all duration-300 disabled:opacity-50 disabled:cursor-not-allowed";
+            const themeClass = primary 
+                ? "bg-yellow-400 text-black hover:bg-yellow-300" 
+                : "bg-transparent border border-gray-600 text-gray-300 hover:bg-gray-800 hover:text-white";
+            
+            return (
+                <button onClick={onClick} disabled={disabled} className={`${baseClass} ${themeClass} ${className}`}>
+                    {children}
+                </button>
+            );
+        };
+
+        const StickerDisplay = ({ emotion, memeText, imageUrl, onDownload, onRegenerate, isDynamic, isProcessed = false, styleType, apiKey }) => {
+            const [isSpeaking, setIsSpeaking] = useState(false);
+            const [audioUrl, setAudioUrl] = useState(null);
+            const [isGeneratingCaption, setIsGeneratingCaption] = useState(false);
+            const [captionsData, setCaptionsData] = useState(null);
+            const [showCaptionModal, setShowCaptionModal] = useState(false);
+
+            const handleSpeak = async () => {
+                if (isSpeaking) return;
+                setIsSpeaking(true);
+                try {
+                    let url = audioUrl;
+                    if (!url) {
+                        const textToSpeak = memeText || emotion;
+                        url = await generateSpeech(textToSpeak, apiKey);
+                        setAudioUrl(url);
+                    }
+                    const audio = new Audio(url);
+                    audio.onended = () => setIsSpeaking(false);
+                    audio.play();
+                } catch (err) {
+                    console.error("語音播放失敗:", err);
+                    setIsSpeaking(false);
+                }
+            };
+
+            const handleGenerateCaption = async () => {
+                if (captionsData) {
+                    setShowCaptionModal(true);
+                    return;
+                }
+                setIsGeneratingCaption(true);
+                try {
+                    const result = await generateSocialCaptions(emotion, memeText, styleType, apiKey);
+                    setCaptionsData(result);
+                    setShowCaptionModal(true);
+                } catch (err) {
+                    console.error("文案生成失敗:", err);
+                } finally {
+                    setIsGeneratingCaption(false);
+                }
+            };
+
+            return (
+                <motion.div
+                    initial={{ opacity: 0, y: 20 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.5 }}
+                    whileHover={isDynamic ? { y: -8 } : {}}
+                    className="relative group p-4 bg-gray-900/50 rounded-xl shadow-lg transition-all duration-300 hover:shadow-2xl border border-gray-800 flex flex-col h-full"
+                >
+                    <div className="aspect-square bg-grid-pattern flex items-center justify-center rounded-lg relative overflow-hidden">
+                        <img src={imageUrl} alt={`貼圖表情 ${emotion}`} className="w-full h-full object-contain" />
+                        {isProcessed && (
+                            <div className="absolute top-2 left-2 bg-green-500 text-white text-xs px-2 py-1 rounded-full font-semibold opacity-70">
+                                透明背景
+                            </div>
+                        )}
+                        <div className="absolute top-2 right-2 flex flex-col gap-2 opacity-0 group-hover:opacity-100 transition-opacity duration-200">
+                            <button onClick={onRegenerate} className="p-2 rounded-full bg-black/60 text-white hover:bg-black/80 backdrop-blur-sm" title="重新生成">
+                                 <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor" className="w-5 h-5"><path strokeLinecap="round" strokeLinejoin="round" d="M16.023 16.023A7.5 7.5 0 1 0 8.25 8.25V6.75a.75.75 0 0 1 1.5 0v3.75a.75.75 0 0 1-.75.75H5.25a.75.75 0 0 1 0-1.5h2.37a5.98 5.98 0 0 1 8.403 8.403Z" /></svg>
+                            </button>
+                            <button onClick={() => onDownload(imageUrl, emotion)} className="p-2 rounded-full bg-black/60 text-white hover:bg-black/80 backdrop-blur-sm" title="下載圖片">
+                                <IconDownload />
+                            </button>
+                        </div>
+                        <AnimatePresence>
+                            {showCaptionModal && captionsData && (
+                                <motion.div 
+                                    initial={{ opacity: 0, y: 20 }}
+                                    animate={{ opacity: 1, y: 0 }}
+                                    exit={{ opacity: 0, y: 20 }}
+                                    className="absolute inset-0 bg-gray-900/95 p-4 flex flex-col overflow-y-auto text-left z-20"
+                                >
+                                    <div className="flex justify-between items-center mb-2">
+                                        <h4 className="text-yellow-400 font-bold text-sm">✨ 推薦文案</h4>
+                                        <button onClick={() => setShowCaptionModal(false)} className="text-gray-400 hover:text-white">✕</button>
+                                    </div>
+                                    <div className="space-y-3 text-xs text-gray-200 flex-1">
+                                        {captionsData.captions.map((cap, i) => (
+                                            <p key={i} className="bg-gray-800 p-2 rounded border border-gray-700 select-all">{cap}</p>
+                                        ))}
+                                        <div className="flex flex-wrap gap-1 mt-2">
+                                            {captionsData.hashtags.map((tag, i) => (
+                                                <span key={i} className="text-blue-400">#{tag}</span>
+                                            ))}
+                                        </div>
+                                    </div>
+                                </motion.div>
+                            )}
+                        </AnimatePresence>
+                    </div>
+
+                    <div className="mt-3 flex justify-between items-center px-1">
+                         <p className="text-lg font-semibold text-gray-300">{emotion}</p>
+                         <div className="flex gap-2">
+                            <button onClick={handleSpeak} disabled={isSpeaking} className={`p-2 rounded-full transition-colors ${isSpeaking ? 'bg-yellow-400 text-black animate-pulse' : 'bg-gray-800 text-gray-400 hover:text-white hover:bg-gray-700'}`} title="朗讀 (Gemini TTS)">
+                                <IconSpeaker />
+                            </button>
+                            <button onClick={handleGenerateCaption} disabled={isGeneratingCaption} className={`p-2 rounded-full transition-colors ${isGeneratingCaption ? 'bg-yellow-400 text-black animate-pulse' : 'bg-gray-800 text-gray-400 hover:text-white hover:bg-gray-700'}`} title="文案 (Gemini Text)">
+                                <IconCaption />
+                            </button>
+                         </div>
+                    </div>
+                </motion.div>
+            );
+        };
+
+        const SkeletonLoader = ({ className }) => (<div className={`animate-pulse bg-gray-800 ${className}`}></div>);
+
+        const LoadingCard = () => (
+            <div className="p-4 bg-gray-900 rounded-xl shadow-md h-full">
+                <div className="aspect-square bg-grid-pattern rounded-lg relative flex items-center justify-center">
+                     <div className="animate-spin rounded-full h-10 w-10 border-t-2 border-b-2 border-yellow-400"></div>
+                </div>
+                <div className="mt-3 flex justify-center"><SkeletonLoader className="h-5 w-1/2 rounded-md" /></div>
+            </div>
+        );
+
+        const ErrorCard = ({ emotion, onRegenerate }) => (
+            <div className="p-4 bg-gray-900 rounded-xl shadow-md border border-red-500/30 h-full">
+                <div className="aspect-square bg-grid-pattern rounded-lg flex flex-col items-center justify-center text-center p-4 border-2 border-dashed border-red-500/50">
+                     <p className="text-red-400 font-medium mb-4">生成失敗</p>
+                     {onRegenerate && <Button onClick={onRegenerate} primary>重試</Button>}
+                </div>
+                <p className="text-center mt-3 text-lg font-semibold text-gray-300 px-3">{emotion}</p>
+            </div>
+        );
+
+        const ErrorNotification = ({ message, onDismiss }) => {
+            if (!message) return null;
+            return (
+                <div className="fixed top-5 left-1/2 z-50 w-full max-w-md p-4 bg-gray-900 border border-gray-700 text-gray-300 rounded-lg shadow-2xl flex items-center justify-between animate-fade-in-down" style={{ transform: 'translateX(-50%)' }}>
+                    <span>{message}</span>
+                    <button onClick={onDismiss} className="p-1 rounded-full hover:bg-gray-800 ml-4">✕</button>
+                </div>
+            );
+        };
+
+        const CameraModal = ({ isOpen, onClose, onCapture }) => {
+            const videoRef = useRef(null);
+            const canvasRef = useRef(null);
+            const streamRef = useRef(null);
+            const [capturedImage, setCapturedImage] = useState(null);
+            const [cameraError, setCameraError] = useState(null);
+
+            const stopCamera = useCallback(() => {
+                if (streamRef.current) {
+                    streamRef.current.getTracks().forEach(track => track.stop());
+                    streamRef.current = null;
+                }
+                if (videoRef.current) videoRef.current.srcObject = null;
+            }, []);
+
+            const startCamera = useCallback(async () => {
+                if (videoRef.current) {
+                    setCameraError(null);
+                    try {
+                        stopCamera();
+                        const stream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1024 }, height: { ideal: 1024 }, facingMode: 'user' } });
+                        videoRef.current.srcObject = stream;
+                        streamRef.current = stream;
+                    } catch (err) {
+                        setCameraError("相機存取被拒絕，請檢查設定。");
+                    }
+                }
+            }, [stopCamera]);
+
+            useEffect(() => {
+                if (isOpen && !capturedImage) startCamera();
+                else stopCamera();
+                return () => stopCamera();
+            }, [isOpen, capturedImage, startCamera, stopCamera]);
+
+            const handleCapture = () => {
+                if (videoRef.current && canvasRef.current) {
+                    const video = videoRef.current;
+                    const canvas = canvasRef.current;
+                    canvas.width = video.videoWidth;
+                    canvas.height = video.videoHeight;
+                    const ctx = canvas.getContext('2d');
+                    ctx.scale(-1, 1);
+                    ctx.drawImage(video, -canvas.width, 0, canvas.width, canvas.height);
+                    setCapturedImage(canvas.toDataURL('image/png'));
+                }
+            };
+
+            const handleConfirm = () => {
+                if (capturedImage) { onCapture(capturedImage); onClose(); }
+            };
+
+            if (!isOpen) return null;
+
+            return (
+                <div className="fixed inset-0 bg-black/80 z-50 flex items-center justify-center p-4">
+                     <motion.div initial={{ opacity: 0, scale: 0.95 }} animate={{ opacity: 1, scale: 1 }} className="bg-gray-900 rounded-2xl p-6 border border-gray-700 w-full max-w-2xl text-center relative">
+                        <h3 className="text-2xl font-semibold mb-4 text-white">相機</h3>
+                        <div className="aspect-square bg-black rounded-lg overflow-hidden relative mb-4 flex items-center justify-center">
+                            {cameraError ? <div className="text-red-400">{cameraError}</div> : (capturedImage ? <img src={capturedImage} className="w-full h-full object-cover" /> : <video ref={videoRef} autoPlay playsInline className="w-full h-full object-cover transform -scale-x-100"></video>)}
+                        </div>
+                        <div className="flex justify-center gap-4">
+                            {capturedImage ? <><Button onClick={() => setCapturedImage(null)}>重拍</Button><Button onClick={handleConfirm} primary>使用</Button></> : <button onClick={handleCapture} disabled={!!cameraError} className="w-20 h-20 rounded-full bg-white border-4 border-gray-600 hover:border-yellow-400"></button>}
+                        </div>
+                        <button onClick={onClose} className="absolute top-4 right-4 text-white">✕</button>
+                        <canvas ref={canvasRef} className="hidden"></canvas>
+                    </motion.div>
+                </div>
+            );
+        };
+
+        // --- API Key Input Component ---
+        const ApiKeyInput = ({ onConfirm }) => {
+            const [inputKey, setInputKey] = useState('');
+            const [error, setError] = useState('');
+
+            const handleSubmit = () => {
+                if (!inputKey.trim().startsWith('AIza')) {
+                    setError('這看起來不像有效的 Gemini API Key (通常以 AIza 開頭)');
+                    return;
+                }
+                onConfirm(inputKey.trim());
+            };
+
+            return (
+                <div className="min-h-screen flex items-center justify-center p-4 bg-black">
+                    <motion.div 
+                        initial={{ opacity: 0, scale: 0.9 }}
+                        animate={{ opacity: 1, scale: 1 }}
+                        className="w-full max-w-md bg-gray-900 p-8 rounded-2xl border border-gray-800 shadow-2xl text-center"
+                    >
+                        <div className="w-16 h-16 bg-yellow-400/10 rounded-full flex items-center justify-center mx-auto mb-6">
+                            <IconKey />
+                        </div>
+                        <h1 className="text-2xl font-bold text-white mb-2">TONY STUDIO<br/>AI貼圖創意發動機</h1>
+                        <p className="text-gray-400 mb-6 text-sm">請輸入您的 Google Gemini API Key 以啟動引擎。<br/>您的 Key 僅會用於當次瀏覽器工作階段，不會被儲存。</p>
+                        
+                        <input 
+                            type="password" 
+                            value={inputKey}
+                            onChange={(e) => { setInputKey(e.target.value); setError(''); }}
+                            placeholder="貼上您的 API Key..."
+                            className="w-full bg-gray-800 border border-gray-700 rounded-lg p-3 text-white mb-4 focus:ring-2 focus:ring-yellow-400 focus:outline-none"
+                        />
+                        {error && <p className="text-red-400 text-sm mb-4">{error}</p>}
+                        
+                        <Button onClick={handleSubmit} primary className="w-full py-3">啟動引擎 🚀</Button>
+                        
+                        <div className="mt-6 text-xs text-gray-500">
+                            <a href="https://aistudio.google.com/app/apikey" target="_blank" className="hover:text-yellow-400 underline">沒有 Key？點此前往 Google AI Studio 申請</a>
+                        </div>
+                    </motion.div>
+                </div>
+            );
+        };
+
+        // --- Main App ---
+
+        const App = () => {
+            const [apiKey, setApiKey] = useState('');
+            const [isKeyConfirmed, setIsKeyConfirmed] = useState(false);
+
+            // App Logic States
+            const [uploadedImage, setUploadedImage] = useState(null);
+            const [generatedImages, setGeneratedImages] = useState([]);
+            const [isLoading, setIsLoading] = useState(false);
+            const [error, setError] = useState(null);
+            const [isUploading, setIsUploading] = useState(false);
+            const [isCameraOpen, setIsCameraOpen] = useState(false);
+            const fileInputRef = useRef(null);
+            const resultsRef = useRef(null);
+
+            // Options
+            const [selectedStickers, setSelectedStickers] = useState([]);
+            const [addText, setAddText] = useState(true);
+            const [isDynamic, setIsDynamic] = useState(true);
+            const [autoRemoveBackground, setAutoRemoveBackground] = useState(true);
+            const [isZipping, setIsZipping] = useState(false);
+            const [selectedStyle, setSelectedStyle] = useState('Q版卡通');
+            const [selectedRatio, setSelectedRatio] = useState('1:1');
+
+            // Gemini Ideas
+            const [customIdeaInput, setCustomIdeaInput] = useState('');
+            const [customStickerPack, setCustomStickerPack] = useState([]);
+            const [isGeneratingIdeas, setIsGeneratingIdeas] = useState(false);
+            const [suggestedThemes, setSuggestedThemes] = useState([]);
+            const [isSuggestingThemes, setIsSuggestingThemes] = useState(false);
+
+            const styles = useMemo(() => Object.keys(styleMap), []);
+            const ratios = useMemo(() => ['1:1', '3:4', '4:3', '16:9'], []);
+
+            const defaultStickerPack = useMemo(() => ({
+                prompts: [
+                    { id: '開心', base: 'a happy, joyful, smiling expression, maybe with stars in the eyes', memeText: 'YAY!' },
+                    { id: '傷心', base: 'a sad expression, with cartoonishly large tears streaming down the face', memeText: 'SO SAD' },
+                    { id: '大笑', base: 'laughing out loud hysterically, eyes squeezed shut', memeText: 'LOL' },
+                    { id: '生氣', base: 'an angry, fuming expression with red cheeks and steam coming out of the ears', memeText: 'GRRR' },
+                    { id: '愛心', base: 'an adoring expression with large heart-shaped eyes', memeText: 'UWU' },
+                    { id: 'OK', base: 'giving a cheerful thumbs-up sign', memeText: 'OK!' },
+                    { id: '問號', base: 'a confused expression with question marks floating around the head', memeText: '???' },
+                    { id: '想睡', base: 'a very sleepy, yawning expression with a snot bubble', memeText: 'Zzz...' },
+                ]
+            }), []);
+            
+            const activeStickerPack = customStickerPack.length > 0 ? customStickerPack : defaultStickerPack.prompts;
+
+            useEffect(() => {
+                if (isKeyConfirmed) {
+                    setSelectedStickers(defaultStickerPack.prompts.map(p => p.id));
+                }
+            }, [isKeyConfirmed, defaultStickerPack]);
+
+            const handleStickerSelection = (id) => {
+                setSelectedStickers(prev => prev.includes(id) ? prev.filter(s => s !== id) : [...prev, id]);
+            };
+
+            const regenerateImageAtIndex = async (imageIndex) => {
+                const imgData = generatedImages[imageIndex];
+                if (!imgData) return;
+                
+                setGeneratedImages(prev => prev.map((img, i) => i === imageIndex ? { ...img, status: 'pending' } : img));
+                setError(null);
+
+                const prompt = activeStickerPack.find(p => p.id === imgData.id);
+                if (!prompt) return;
+
+                try {
+                    const imageWithoutPrefix = uploadedImage.split(',')[1];
+                    const instruction = getModelInstruction(prompt, addText, selectedStyle, selectedRatio);
+                    
+                    const payload = {
+                        contents: [{
+                            parts: [
+                                { text: instruction },
+                                { inlineData: { mimeType: "image/png", data: imageWithoutPrefix } }
+                            ]
+                        }],
+                    };
+
+                    const imageUrl = await generateImageWithRetry(payload, apiKey);
+                    let finalUrl = imageUrl;
+                    let isProcessed = false;
+
+                    if (autoRemoveBackground) {
+                        try {
+                            finalUrl = await removeBackground(imageUrl);
+                            isProcessed = true;
+                        } catch(e) { console.error(e); }
+                    }
+
+                    setGeneratedImages(prev => prev.map((img, i) => 
+                        i === imageIndex ? { ...img, status: 'success', imageUrl: finalUrl, isProcessed, memeText: prompt.memeText } : img
+                    ));
+                } catch (err) {
+                    setError(`重新生成失敗: ${err.message}`);
+                    setGeneratedImages(prev => prev.map((img, i) => i === imageIndex ? { ...img, status: 'failed' } : img));
+                }
+            };
+
+            const handleImageUpload = async (e) => {
+                const file = e.target.files[0];
+                if (file) {
+                    setIsUploading(true);
+                    try {
+                        const base64 = await toBase64(file);
+                        setUploadedImage(base64);
+                        setGeneratedImages([]);
+                        setSuggestedThemes([]);
+                    } catch (err) { setError("圖片處理失敗"); }
+                    finally { setIsUploading(false); }
+                }
+            };
+
+            const handleGenerateClick = async () => {
+                if (!uploadedImage || selectedStickers.length === 0) return;
+                setIsLoading(true);
+                setGeneratedImages([]);
+                setError(null);
+                setTimeout(() => resultsRef.current?.scrollIntoView({ behavior: 'smooth' }), 100);
+
+                const imageWithoutPrefix = uploadedImage.split(',')[1];
+                const prompts = activeStickerPack.filter(p => selectedStickers.includes(p.id));
+
+                setGeneratedImages(prompts.map(p => ({ id: p.id, memeText: p.memeText, status: 'pending', imageUrl: null })));
+
+                for (let i = 0; i < prompts.length; i++) {
+                    const p = prompts[i];
+                    try {
+                        const instruction = getModelInstruction(p, addText, selectedStyle, selectedRatio);
+                        const payload = { contents: [{ parts: [{ text: instruction }, { inlineData: { mimeType: "image/png", data: imageWithoutPrefix } }] }] };
+                        
+                        const rawUrl = await generateImageWithRetry(payload, apiKey);
+                        let finalUrl = rawUrl;
+                        let isProcessed = false;
+                        
+                        if (autoRemoveBackground) {
+                            try {
+                                finalUrl = await removeBackground(rawUrl);
+                                isProcessed = true;
+                            } catch(e) { console.warn("去背失敗", e); }
+                        }
+
+                        setGeneratedImages(prev => prev.map((img, idx) => 
+                            idx === i ? { ...img, status: 'success', imageUrl: finalUrl, isProcessed, memeText: p.memeText } : img
+                        ));
+                    } catch (err) {
+                        console.error(err);
+                        setGeneratedImages(prev => prev.map((img, idx) => idx === i ? { ...img, status: 'failed' } : img));
+                    }
+                }
+                setIsLoading(false);
+            };
+
+            const handleDownloadAllAsZip = async () => {
+                if (isZipping || typeof window.JSZip === 'undefined') return;
+                setIsZipping(true);
+                try {
+                    const zip = new window.JSZip();
+                    const validImages = generatedImages.filter(img => img.status === 'success');
+                    if(validImages.length === 0) throw new Error("無有效圖片");
+
+                    await Promise.all(validImages.map(async (img) => {
+                         const res = await fetch(img.imageUrl);
+                         const blob = await res.blob();
+                         zip.file(`sticker-${img.id}.png`, blob);
+                    }));
+
+                    const content = await zip.generateAsync({ type: "blob" });
+                    const link = document.createElement("a");
+                    link.href = URL.createObjectURL(content);
+                    link.download = "tony-studio-stickers.zip";
+                    document.body.appendChild(link);
+                    link.click();
+                    document.body.removeChild(link);
+                } catch (err) { setError("打包下載失敗"); }
+                finally { setIsZipping(false); }
+            };
+
+            const handleGetInspiration = async () => {
+                if (!uploadedImage) return;
+                setIsSuggestingThemes(true);
+                try {
+                    const imageWithoutPrefix = uploadedImage.split(',')[1];
+                    const payload = {
+                        contents: [{ parts: [
+                            { text: `Analyze this image. Suggest 3 creative, short, fun sticker pack themes in Traditional Chinese (JSON array only).` },
+                            { inlineData: { mimeType: "image/png", data: imageWithoutPrefix } }
+                        ] }],
+                        generationConfig: { responseMimeType: "application/json" }
+                    };
+                    // UPDATED: Used correct model name
+                    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+                    const res = await fetchWithRetry(apiUrl, { method: 'POST', body: JSON.stringify(payload) });
+                    const themes = JSON.parse(res.candidates[0].content.parts[0].text);
+                    setSuggestedThemes(themes);
+                } catch(err) { setError("靈感生成失敗"); }
+                finally { setIsSuggestingThemes(false); }
+            };
+
+            const handleGenerateIdeas = async () => {
+                if(!customIdeaInput) return;
+                setIsGeneratingIdeas(true);
+                try {
+                    const prompt = `Generate 6 sticker ideas for theme: "${customIdeaInput}". JSON Array format: [{"id":"TC name", "base":"English prompt", "memeText":"Short English text"}].`;
+                    // UPDATED: Used correct model name
+                    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${apiKey}`;
+                    const payload = { 
+                        contents: [{ parts: [{ text: prompt }] }],
+                        generationConfig: { responseMimeType: "application/json" }
+                    };
+                    const res = await fetchWithRetry(apiUrl, { method: 'POST', body: JSON.stringify(payload) });
+                    const ideas = JSON.parse(res.candidates[0].content.parts[0].text);
+                    setCustomStickerPack(ideas);
+                    setSelectedStickers(ideas.map(i => i.id));
+                } catch(err) { setError("創意生成失敗"); }
+                finally { setIsGeneratingIdeas(false); }
+            };
+
+            if (!isKeyConfirmed) {
+                return <ApiKeyInput onConfirm={(key) => { setApiKey(key); setIsKeyConfirmed(true); }} />;
+            }
+
+            return (
+                <>
+                <CameraModal isOpen={isCameraOpen} onClose={() => setIsCameraOpen(false)} onCapture={(img) => { setUploadedImage(img); setGeneratedImages([]); }} />
+                <div className="bg-black text-gray-200 min-h-screen flex flex-col items-center p-4 pb-20">
+                    <ErrorNotification message={error} onDismiss={() => setError(null)} />
+                    
+                    <div className="w-full max-w-6xl mx-auto">
+                        <header className="text-center my-10 md:my-12 relative">
+                            <button onClick={() => setIsKeyConfirmed(false)} className="absolute top-0 right-0 text-xs text-gray-600 hover:text-gray-400">重設 Key</button>
+                            <h1 className="text-4xl sm:text-5xl md:text-6xl font-black text-white tracking-tight leading-tight">
+                                TONY STUDIO<br />
+                                <span className="text-yellow-400">AI貼圖創意發動機</span>
+                            </h1>
+                            <p className="mt-4 text-base sm:text-lg text-gray-500 max-w-2xl mx-auto">HTML通用版 - 輸入 Key 立即使用</p>
+                        </header>
+
+                        <main>
+                            <div className="bg-gray-900/50 backdrop-blur-sm p-4 sm:p-8 rounded-2xl shadow-2xl border border-gray-800 mb-16">
+                                <div className="grid grid-cols-1 lg:grid-cols-2 gap-8 md:gap-10">
+                                    {/* Left: Upload */}
+                                    <div>
+                                        <h2 className="text-xl sm:text-2xl font-semibold mb-6 text-white">1. 上傳您的照片</h2>
+                                        <div onClick={() => fileInputRef.current?.click()} className="w-full aspect-square border-4 border-dashed border-gray-700 rounded-xl flex items-center justify-center cursor-pointer hover:border-yellow-400 bg-gray-800 overflow-hidden relative">
+                                            {isUploading ? <div className="animate-spin rounded-full h-10 w-10 border-t-2 border-yellow-400"></div> :
+                                             uploadedImage ? <img src={uploadedImage} className="w-full h-full object-cover" /> :
+                                             <div className="text-center text-gray-500"><IconUpload /><p className="mt-4">點擊上傳或使用相機</p></div>}
+                                             {/* Cam button overlay if needed */}
+                                        </div>
+                                        <div className="flex gap-4 mt-4">
+                                            <Button onClick={() => fileInputRef.current?.click()} className="flex-1">更換檔案</Button>
+                                            <Button onClick={() => setIsCameraOpen(true)} className="flex-1"><div className="flex items-center justify-center gap-2"><IconCamera/>相機</div></Button>
+                                            <input type="file" ref={fileInputRef} onChange={handleImageUpload} accept="image/*" className="hidden" />
+                                        </div>
+                                    </div>
+
+                                    {/* Right: Ideas */}
+                                    <div>
+                                        <h2 className="text-xl sm:text-2xl font-semibold mb-6 text-white">2. 創意點子</h2>
+                                        <div className="bg-gray-800/50 p-4 rounded-lg border border-gray-700 mb-6">
+                                            <div className="mb-3">
+                                                <Button onClick={handleGetInspiration} disabled={!uploadedImage || isSuggestingThemes} className="w-full text-sm">
+                                                    {isSuggestingThemes ? "分析中..." : <><IconSparkles /> 從圖片找靈感</>}
+                                                </Button>
+                                                {suggestedThemes.length > 0 && <div className="flex flex-wrap gap-2 mt-3">{suggestedThemes.map(t => <button key={t} onClick={()=>{setCustomIdeaInput(t);handleGenerateIdeas();}} className="px-3 py-1 bg-gray-700 text-xs rounded-full hover:bg-gray-600">{t}</button>)}</div>}
+                                            </div>
+                                            <div className="flex gap-2">
+                                                <input value={customIdeaInput} onChange={e=>setCustomIdeaInput(e.target.value)} placeholder="輸入主題 (例如: 貓咪喝咖啡)" className="flex-1 bg-gray-900 border border-gray-600 rounded-lg px-3 text-sm focus:ring-yellow-400 focus:outline-none" />
+                                                <Button onClick={handleGenerateIdeas} disabled={isGeneratingIdeas} primary className="whitespace-nowrap px-4">{isGeneratingIdeas ? "..." : "生成"}</Button>
+                                            </div>
+                                        </div>
+
+                                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                                            {activeStickerPack.map(p => (
+                                                <label key={p.id} className={`cursor-pointer p-2 rounded-lg border-2 text-center transition-colors ${selectedStickers.includes(p.id) ? 'bg-yellow-400/20 border-yellow-400 text-white' : 'bg-gray-800 border-gray-700 text-gray-300'}`}>
+                                                    <input type="checkbox" checked={selectedStickers.includes(p.id)} onChange={() => handleStickerSelection(p.id)} className="hidden" />
+                                                    <span className="text-sm font-semibold">{p.id}</span>
+                                                </label>
+                                            ))}
+                                        </div>
+                                    </div>
+                                </div>
+
+                                {/* Styles & Settings */}
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-8 mt-8 pt-8 border-t border-gray-800">
+                                    <div>
+                                        <h3 className="text-lg font-semibold mb-3 text-white">風格</h3>
+                                        <div className="flex flex-wrap gap-2">
+                                            {styles.map(s => <button key={s} onClick={()=>setSelectedStyle(s)} className={`px-3 py-1 text-xs rounded ${selectedStyle===s ? 'bg-yellow-400 text-black' : 'bg-gray-800 text-gray-300'}`}>{s}</button>)}
+                                        </div>
+                                    </div>
+                                    <div>
+                                        <h3 className="text-lg font-semibold mb-3 text-white">設定</h3>
+                                        <div className="flex gap-4">
+                                            {['addText', 'isDynamic', 'autoRemoveBackground'].map(opt => (
+                                                <div key={opt} className="flex items-center">
+                                                    <input type="checkbox" checked={eval(opt)} onChange={e => {
+                                                        if(opt==='addText') setAddText(e.target.checked);
+                                                        if(opt==='isDynamic') setIsDynamic(e.target.checked);
+                                                        if(opt==='autoRemoveBackground') setAutoRemoveBackground(e.target.checked);
+                                                    }} className="custom-checkbox w-4 h-4 rounded-sm bg-gray-800 border-gray-500 appearance-none border-2 checked:bg-yellow-400" />
+                                                    <label className="ml-2 text-sm text-gray-300 capitalize">{opt === 'addText' ? '文字' : opt === 'isDynamic' ? '動態' : '去背'}</label>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <div className="mt-12 text-center">
+                                    <Button onClick={handleGenerateClick} disabled={!uploadedImage || isLoading} primary className="px-12 py-4 text-lg">
+                                        {isLoading ? "生成中..." : <><IconSparkles /> 一鍵生成</>}
+                                    </Button>
+                                </div>
+                            </div>
+
+                            <div ref={resultsRef}>
+                                {generatedImages.length > 0 && (
+                                    <div className="mt-16">
+                                        <h2 className="text-3xl font-bold text-white mb-8 text-center">生成結果</h2>
+                                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-4">
+                                            {generatedImages.map((img, idx) => (
+                                                img.status === 'success' ? 
+                                                <StickerDisplay key={idx} {...img} emotion={img.id} styleType={selectedStyle} onRegenerate={()=>regenerateImageAtIndex(idx)} onDownload={(url, name)=> {const a=document.createElement('a'); a.href=url; a.download=`sticker-${name}.png`; a.click();}} isDynamic={isDynamic} apiKey={apiKey} /> :
+                                                img.status === 'failed' ? <ErrorCard key={idx} emotion={img.id} onRegenerate={()=>regenerateImageAtIndex(idx)} /> :
+                                                <LoadingCard key={idx} />
+                                            ))}
+                                        </div>
+                                        <div className="text-center mt-12 mb-12">
+                                            <Button onClick={handleDownloadAllAsZip} disabled={isZipping} primary>{isZipping ? "打包中..." : <><IconZip /> 打包下載</>}</Button>
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+                        </main>
+                        <footer className="text-center py-8 text-gray-600 text-sm">
+                            <p>Created by TONY YANG 楊文澤老師 | Powered by Google Gemini</p>
+                        </footer>
+                    </div>
+                </div>
+                </>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
